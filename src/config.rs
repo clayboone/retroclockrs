@@ -34,6 +34,9 @@ pub struct WindowStateFile {
     /// Smooth-sweep second hand instead of once-per-second tick.
     #[serde(default)]
     pub smooth_second_hand: bool,
+    /// Reduce numeral scaling (nonlinear): keeps size changes more subtle.
+    #[serde(default, alias = "font_scaling_enabled")]
+    pub reduce_font_scaling: bool,
     /// Show the debug overlay text.
     #[serde(default)]
     pub debug_text: bool,
@@ -84,6 +87,7 @@ impl Default for WindowStateFile {
             window_y: None,
             radius: crate::style::DEFAULT_CIRCLE_RADIUS,
             smooth_second_hand: false,
+            reduce_font_scaling: false,
             debug_text: false,
             inner_face_alpha: default_inner_face_alpha(),
             pm_marker_label: default_pm_marker_label(),
@@ -285,6 +289,7 @@ mod tests {
         assert!(state.window_x.is_none());
         assert!(state.window_y.is_none());
         assert!(!state.smooth_second_hand);
+        assert!(!state.reduce_font_scaling);
         assert!(!state.debug_text);
         assert_eq!(state.inner_face_alpha, 150);
         assert_eq!(state.pm_marker_label, "\u{1F506}");

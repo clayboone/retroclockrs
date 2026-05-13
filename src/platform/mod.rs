@@ -21,6 +21,9 @@ pub use windows::update_radius;
 pub use windows::get_cursor_screen_pos;
 
 #[cfg(windows)]
+pub use windows::is_secondary_button_down;
+
+#[cfg(windows)]
 pub use windows::install_tray;
 
 #[cfg(windows)]
@@ -38,6 +41,11 @@ pub fn update_radius(_radius: f32) {}
 #[cfg(not(windows))]
 pub fn get_cursor_screen_pos() -> Option<eframe::egui::Pos2> {
     None
+}
+
+#[cfg(not(windows))]
+pub fn is_secondary_button_down() -> bool {
+    false
 }
 
 #[cfg(not(windows))]

@@ -107,10 +107,10 @@ struct RetroClockApp {
     next_state_save: Instant,
     /// Screen-space pointer position at the moment RMB was pressed.
     rclick_press_screen: Option<egui::Pos2>,
-    /// Clock radius at the moment RMB was pressed.
-    rclick_press_radius: f32,
-    /// Screen-space primary clock-center position at the moment RMB was pressed.
-    rclick_primary_screen_center: egui::Pos2,
+    /// Screen-space top-left of the primary clock bounding square at RMB press.
+    rclick_primary_screen_top_left: egui::Pos2,
+    /// Primary clock diameter at RMB press; used to avoid initial resize jump.
+    rclick_press_diameter: f32,
     /// True once the pointer has moved far enough to be treated as a resize drag.
     rclick_is_resize: bool,
     /// When Config mode was entered (used for auto-timeout).
@@ -136,8 +136,8 @@ impl RetroClockApp {
             window_state,
             next_state_save: Instant::now() + STATE_SAVE_INTERVAL,
             rclick_press_screen: None,
-            rclick_press_radius: DEFAULT_CIRCLE_RADIUS,
-            rclick_primary_screen_center: egui::Pos2::ZERO,
+            rclick_primary_screen_top_left: egui::Pos2::ZERO,
+            rclick_press_diameter: DEFAULT_CIRCLE_RADIUS * 2.0,
             rclick_is_resize: false,
             config_mode_entered: None,
             sidecar_anim_t: 0.0,
@@ -343,10 +343,17 @@ impl eframe::App for RetroClockApp {
                 // ── Raw RMB state ─────────────────────────────────────────
                 let rbutton_pressed =
                     ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary));
-                let rbutton_down =
+                let rbutton_down_egui =
                     ctx.input(|i| i.pointer.button_down(egui::PointerButton::Secondary));
-                let rbutton_released =
+                let rbutton_released_egui =
                     ctx.input(|i| i.pointer.button_released(egui::PointerButton::Secondary));
+                let rbutton_down = if cfg!(windows) {
+                    platform::is_secondary_button_down()
+                } else {
+                    rbutton_down_egui
+                };
+                let rbutton_released =
+                    rbutton_released_egui || (self.rclick_press_screen.is_some() && !rbutton_down);
 
                 // Right-click press starts potential radial resize in both modes.
                 if pointer_in_circle && rbutton_pressed {
@@ -356,14 +363,15 @@ impl eframe::App for RetroClockApp {
                             .input(|i| i.viewport().outer_rect)
                             .map(|r| r.min + primary_center.to_vec2())
                             .unwrap_or(screen_pos); // fallback: use cursor
+                        let screen_top_left = screen_center - egui::vec2(radius, radius);
                         self.rclick_press_screen = Some(screen_pos);
-                        self.rclick_press_radius = radius;
-                        self.rclick_primary_screen_center = screen_center;
+                        self.rclick_primary_screen_top_left = screen_top_left;
+                        self.rclick_press_diameter = radius * 2.0;
                         self.rclick_is_resize = false;
                     }
                 }
 
-                // While RMB is held, apply radial resize once drag threshold is exceeded.
+                // While RMB is held, resize from the primary clock's top-left anchor.
                 if rbutton_down {
                     if let (Some(press_pos), Some(cur_screen)) =
                         (self.rclick_press_screen, cursor_screen)
@@ -373,16 +381,19 @@ impl eframe::App for RetroClockApp {
                         }
 
                         if self.rclick_is_resize {
-                            let dist_start = press_pos
-                                .distance(self.rclick_primary_screen_center)
-                                .max(1.0);
-                            let dist_now = cur_screen.distance(self.rclick_primary_screen_center);
-                            let new_radius = (self.rclick_press_radius * dist_now / dist_start)
-                                .clamp(min_r, max_r);
+                            // Cursor is read in physical pixels on Windows; convert to logical
+                            // points so high-DPI displays don't feel overly sensitive.
+                            let logical_scale = ctx.pixels_per_point().max(1.0);
+                            let delta = (cur_screen - press_pos) / logical_scale;
+                            let delta_diameter = delta.x.max(delta.y);
+                            let new_diameter =
+                                (self.rclick_press_diameter + delta_diameter).max(2.0);
+                            let new_radius = (new_diameter * 0.5).clamp(min_r, max_r);
                             let new_layout = layout_metrics(self.mode, new_radius);
-                            // Keep the primary clock center fixed while resizing.
-                            let new_pos = self.rclick_primary_screen_center
-                                - new_layout.primary_center.to_vec2();
+                            // Keep the clock's top-left anchor fixed while resizing.
+                            let new_primary_center = self.rclick_primary_screen_top_left
+                                + egui::vec2(new_radius, new_radius);
+                            let new_pos = new_primary_center - new_layout.primary_center.to_vec2();
 
                             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
                                 new_layout.window_size,
@@ -474,6 +485,7 @@ impl eframe::App for RetroClockApp {
                         pm_marker_label: &self.window_state.value.pm_marker_label,
                         radius,
                         smooth,
+                        reduce_font_scaling: self.window_state.value.reduce_font_scaling,
                         inner_face_alpha: self.window_state.value.inner_face_alpha,
                         preview_max_radius: preview_max_r,
                     },
@@ -659,8 +671,7 @@ mod tests {
         let gap = sidecar_gap(radius);
         let metrics = layout_metrics(Mode::Config, radius);
         // In config mode, window width should be: margin + diameter + gap + diameter + margin
-        let expected_width =
-            WINDOW_EDGE_MARGIN + diameter + gap + diameter + WINDOW_EDGE_MARGIN;
+        let expected_width = WINDOW_EDGE_MARGIN + diameter + gap + diameter + WINDOW_EDGE_MARGIN;
         let expected_height = diameter + WINDOW_EDGE_MARGIN * 2.0;
         assert_eq!(metrics.window_size.x, expected_width);
         assert_eq!(metrics.window_size.y, expected_height);
@@ -706,11 +717,7 @@ mod tests {
         let metrics = layout_metrics(Mode::Config, 100.0);
         // Primary center should be same in both modes
         let metrics_normal = layout_metrics(Mode::Clock, 100.0);
-        assert_eq!(
-            metrics.primary_center.x, metrics_normal.primary_center.x
-        );
-        assert_eq!(
-            metrics.primary_center.y, metrics_normal.primary_center.y
-        );
+        assert_eq!(metrics.primary_center.x, metrics_normal.primary_center.x);
+        assert_eq!(metrics.primary_center.y, metrics_normal.primary_center.y);
     }
 }

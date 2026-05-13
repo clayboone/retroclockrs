@@ -2,7 +2,15 @@ use eframe::egui;
 
 use crate::config::{StartupPositionMode, WindowStateFile};
 
-const PM_OPTIONS: &[&str] = &["\u{2600}", "\u{1F31E}", "\u{1F313}", "\u{1F31C}", "\u{1F940}", "\u{1F551}", "PM"];
+const PM_OPTIONS: &[&str] = &[
+    "\u{2600}",
+    "\u{1F31E}",
+    "\u{1F313}",
+    "\u{1F31C}",
+    "\u{1F940}",
+    "\u{1F551}",
+    "PM",
+];
 
 /// Show the configuration overlay panel centered on the sidecar clock face.
 ///
@@ -64,6 +72,17 @@ pub fn show(
                         28.0,
                         "Animates the second hand with a smooth continuous sweep \
                          instead of once-per-second ticks.",
+                    );
+                    ui.add_space(4.0);
+
+                    // ── Reduce Font Scaling ─────────────────────────────
+                    toggle_row(
+                        ui,
+                        "Reduce Font Scaling",
+                        &mut state.reduce_font_scaling,
+                        28.0,
+                        "When enabled, clock numerals use gentler nonlinear scaling so font size
+                         changes less aggressively across clock sizes.",
                     );
                     ui.add_space(4.0);
 

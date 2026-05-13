@@ -31,12 +31,27 @@ pub struct ClockPaintParams<'a> {
     pub pm_marker_label: &'a str,
     pub radius: f32,
     pub smooth: bool,
+    pub reduce_font_scaling: bool,
     pub inner_face_alpha: u8,
     pub preview_max_radius: Option<f32>,
 }
 
+fn hour_number_font_size(radius: f32, reduce_font_scaling: bool) -> f32 {
+    if !reduce_font_scaling {
+        let scale = radius / crate::style::DEFAULT_CIRCLE_RADIUS;
+        return 24.0 * scale;
+    }
+
+    // Keep numerals around 12pt for typical clock sizes (about 400-600 px canvas)
+    // while changing more gently outside that band.
+    let canvas = radius * 2.0 + 10.0;
+    let normalized = (canvas / 500.0).clamp(0.25, 4.0);
+    (40.0 * normalized.powf(0.35)).clamp(8.0, 20.0)
+}
+
 pub fn paint_clock(painter: &egui::Painter, params: &ClockPaintParams<'_>) {
     let scale = params.radius / crate::style::DEFAULT_CIRCLE_RADIUS;
+    let hour_font_size = hour_number_font_size(params.radius, params.reduce_font_scaling);
 
     let second = if params.smooth {
         params.now.second() as f32 + params.now.nanosecond() as f32 / 1_000_000_000.0
@@ -83,7 +98,7 @@ pub fn paint_clock(painter: &egui::Painter, params: &ClockPaintParams<'_>) {
             pos,
             egui::Align2::CENTER_CENTER,
             number.to_string(),
-            egui::FontId::proportional(24.0 * scale),
+            egui::FontId::proportional(hour_font_size),
             egui::Color32::WHITE,
         );
     }

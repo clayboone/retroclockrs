@@ -52,6 +52,16 @@ pub fn get_cursor_screen_pos() -> Option<egui::Pos2> {
     }
 }
 
+/// Return true while the physical RMB is currently down.
+pub fn is_secondary_button_down() -> bool {
+    unsafe {
+        // Negative return => high-order bit set => key/button currently down.
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RBUTTON as i32,
+        ) < 0
+    }
+}
+
 type SubclassProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM, usize, usize) -> LRESULT;
 
 #[link(name = "comctl32")]
