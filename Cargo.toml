@@ -1,0 +1,25 @@
+[package]
+name = "retroclockrs"
+version = "0.1.0"
+edition = "2021"
+description = "A retro, analog clock for your desktop, written in Rust."
+authors = ["Clay Boone <tener.hades@gmail.com>"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/clayboone/retroclockrs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = true, features = ["clock"] }
+eframe = "0.33.0"
+egui = "0.33.0"
+raw-window-handle = "0.6"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+    "Win32_System_LibraryLoader",
+] }
