@@ -19,6 +19,14 @@ pub enum StartupPositionMode {
     SystemDefault,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PomodoroArcStyle {
+    #[default]
+    Line,
+    Fill,
+}
+
 // ---------------------------------------------------------------------------
 // Window state (app-managed; all user settings live here)
 // ---------------------------------------------------------------------------
@@ -58,6 +66,15 @@ pub struct WindowStateFile {
     /// Periodically reassert always-on-top z-order.
     #[serde(default)]
     pub always_on_top_reclaim: bool,
+    /// Last pomodoro duration set by the user (minutes, 1..=60).
+    #[serde(default = "default_pom_duration_minutes")]
+    pub pom_duration_minutes: u32,
+    /// How many minutes each scroll tick adjusts the pomodoro timer (1..=10).
+    #[serde(default = "default_pom_scroll_increment")]
+    pub pom_scroll_increment: u32,
+    /// How the active pomodoro indicator is drawn on the main clock.
+    #[serde(default)]
+    pub pom_arc_style: PomodoroArcStyle,
 }
 
 fn default_radius() -> f32 {
@@ -80,6 +97,14 @@ fn default_config_mode_timeout_secs() -> u32 {
     20
 }
 
+fn default_pom_duration_minutes() -> u32 {
+    25
+}
+
+fn default_pom_scroll_increment() -> u32 {
+    1
+}
+
 impl Default for WindowStateFile {
     fn default() -> Self {
         Self {
@@ -95,6 +120,9 @@ impl Default for WindowStateFile {
             max_canvas_size: default_max_canvas_size(),
             config_mode_timeout_secs: default_config_mode_timeout_secs(),
             always_on_top_reclaim: false,
+            pom_duration_minutes: default_pom_duration_minutes(),
+            pom_scroll_increment: default_pom_scroll_increment(),
+            pom_arc_style: PomodoroArcStyle::default(),
         }
     }
 }
@@ -110,6 +138,8 @@ impl WindowStateFile {
         };
         self.max_canvas_size = self.max_canvas_size.max(MIN_CANVAS_SIZE + 100);
         self.config_mode_timeout_secs = self.config_mode_timeout_secs.max(3);
+        self.pom_duration_minutes = self.pom_duration_minutes.clamp(1, 60);
+        self.pom_scroll_increment = self.pom_scroll_increment.clamp(1, 10);
         self
     }
 

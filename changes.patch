@@ -1,0 +1,1353 @@
+diff --git a/src/app.rs b/src/app.rs
+index dfedcd5..2e75d54 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -9,17 +9,20 @@ use crate::style::{canvas_size_for_radius, clock_outline, DEFAULT_CIRCLE_RADIUS,
+ use crate::widgets::analog_clock;
+ use crate::widgets::config_overlay;
+ use crate::widgets::debug_overlay;
++use crate::widgets::pomodoro_sidecar;
+ 
+ const REPAINT_INTERVAL: Duration = Duration::from_millis(100);
+ const STATE_SAVE_INTERVAL: Duration = Duration::from_secs(5);
+ /// Pointer must move more than this many logical pixels before a right-click is
+-/// treated as a resize drag rather than a tap to enter Config mode.
++/// treated as a resize drag rather than a context menu tap.
+ const RESIZE_DRAG_THRESHOLD: f32 = 5.0;
+ const WINDOW_EDGE_MARGIN: f32 = 5.0;
+ const SIDECAR_GAP_MIN: f32 = 16.0;
+ const SIDECAR_GAP_MAX: f32 = 56.0;
+ /// Duration of the Side Car slide-out / slide-in animation in seconds.
+ const SIDECAR_ANIM_SECS: f32 = 0.28;
++/// Fixed size of the config window (width, height).
++const CONFIG_WINDOW_SIZE: [f32; 2] = [300.0, 560.0];
+ 
+ fn ease_out_cubic(t: f32) -> f32 {
+     1.0 - (1.0 - t).powi(3)
+@@ -81,7 +84,7 @@ fn layout_metrics(mode: Mode, radius: f32) -> LayoutMetrics {
+     let diameter = radius * 2.0;
+     let primary_center = egui::pos2(WINDOW_EDGE_MARGIN + radius, WINDOW_EDGE_MARGIN + radius);
+ 
+-    if mode == Mode::Config {
++    if mode == Mode::Sidecar {
+         let gap = sidecar_gap(radius);
+         let sidecar_center = egui::pos2(primary_center.x + diameter + gap, primary_center.y);
+         let width = WINDOW_EDGE_MARGIN + diameter + gap + diameter + WINDOW_EDGE_MARGIN;
+@@ -113,14 +116,24 @@ struct RetroClockApp {
+     rclick_press_diameter: f32,
+     /// True once the pointer has moved far enough to be treated as a resize drag.
+     rclick_is_resize: bool,
+-    /// When Config mode was entered (used for auto-timeout).
+-    config_mode_entered: Option<Instant>,
+     /// Visual progress of the Side Car slide animation: 0 = hidden behind clock, 1 = fully out.
+     sidecar_anim_t: f32,
+-    /// True while the Side Car is animating closed (mode stays Config until t reaches 0).
++    /// True while the Side Car is animating closed (mode stays Sidecar until t reaches 0).
+     sidecar_closing: bool,
+-    /// Max-radius preview value from the previous frame's config overlay interaction.
++    /// Max-radius preview value from the config overlay interaction.
+     preview_max_radius: Option<f32>,
++    /// Whether the config secondary window is open.
++    config_open: bool,
++    /// Whether the right-click context menu is visible.
++    context_menu_open: bool,
++    /// Window-space position where the context menu should appear.
++    context_menu_pos: Option<egui::Pos2>,
++    /// When the active pomodoro timer was started.
++    active_pom_start: Option<Instant>,
++    /// Duration of the active pomodoro timer in minutes.
++    active_pom_duration_mins: u32,
++    /// True while `always_on_top_reclaim` has been paused (config window open).
++    always_on_top_reclaim_paused: bool,
+     #[cfg(windows)]
+     overlay_hooks_installed: bool,
+     #[cfg(windows)]
+@@ -131,6 +144,7 @@ struct RetroClockApp {
+ 
+ impl RetroClockApp {
+     fn new(window_state: WindowState) -> Self {
++        let pom_duration = window_state.value.pom_duration_minutes;
+         Self {
+             mode: Mode::default(),
+             window_state,
+@@ -139,10 +153,15 @@ impl RetroClockApp {
+             rclick_primary_screen_top_left: egui::Pos2::ZERO,
+             rclick_press_diameter: DEFAULT_CIRCLE_RADIUS * 2.0,
+             rclick_is_resize: false,
+-            config_mode_entered: None,
+             sidecar_anim_t: 0.0,
+             sidecar_closing: false,
+             preview_max_radius: None,
++            config_open: false,
++            context_menu_open: false,
++            context_menu_pos: None,
++            active_pom_start: None,
++            active_pom_duration_mins: pom_duration,
++            always_on_top_reclaim_paused: false,
+             #[cfg(windows)]
+             overlay_hooks_installed: false,
+             #[cfg(windows)]
+@@ -152,15 +171,14 @@ impl RetroClockApp {
+         }
+     }
+ 
+-    fn enter_config_mode(&mut self, ctx: &egui::Context, radius: f32) {
+-        if self.mode == Mode::Config {
++    fn enter_sidecar_mode(&mut self, ctx: &egui::Context, radius: f32) {
++        if self.mode == Mode::Sidecar {
+             self.sidecar_closing = false;
+-            self.config_mode_entered = Some(Instant::now());
+             return;
+         }
+ 
+         let old_layout = layout_metrics(Mode::Clock, radius);
+-        let new_layout = layout_metrics(Mode::Config, radius);
++        let new_layout = layout_metrics(Mode::Sidecar, radius);
+         if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+             let primary_screen = outer.min + old_layout.primary_center.to_vec2();
+             let new_pos = primary_screen - new_layout.primary_center.to_vec2();
+@@ -172,8 +190,15 @@ impl RetroClockApp {
+             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(new_layout.window_size));
+         }
+         self.sidecar_closing = false;
+-        self.mode = Mode::Config;
+-        self.config_mode_entered = Some(Instant::now());
++        self.mode = Mode::Sidecar;
++    }
++
++    fn open_config(&mut self) {
++        self.config_open = true;
++        // Pause always-on-top reclaim so the config window can stay on top
++        if self.window_state.value.always_on_top_reclaim {
++            self.always_on_top_reclaim_paused = true;
++        }
+     }
+ }
+ 
+@@ -253,7 +278,7 @@ impl eframe::App for RetroClockApp {
+                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+-                    self.enter_config_mode(ctx, radius);
++                    self.open_config();
+                 }
+                 platform::TrayCommand::Quit => {
+                     self.quitting_from_tray = true;
+@@ -265,7 +290,7 @@ impl eframe::App for RetroClockApp {
+         }
+ 
+         #[cfg(windows)]
+-        if self.window_state.value.always_on_top_reclaim {
++        if self.window_state.value.always_on_top_reclaim && !self.always_on_top_reclaim_paused {
+             platform::reassert_topmost(frame);
+         }
+ 
+@@ -279,7 +304,7 @@ impl eframe::App for RetroClockApp {
+         {
+             let dt = ctx.input(|i| i.stable_dt).min(0.1);
+             let speed = 1.0 / SIDECAR_ANIM_SECS;
+-            let target = if self.mode == Mode::Config && !self.sidecar_closing {
++            let target = if self.mode == Mode::Sidecar && !self.sidecar_closing {
+                 1.0_f32
+             } else {
+                 0.0_f32
+@@ -297,8 +322,7 @@ impl eframe::App for RetroClockApp {
+         if self.sidecar_closing && self.sidecar_anim_t <= 0.0 {
+             self.sidecar_closing = false;
+             self.mode = Mode::Clock;
+-            self.config_mode_entered = None;
+-            let closed_layout = layout_metrics(Mode::Config, radius);
++            let closed_layout = layout_metrics(Mode::Sidecar, radius);
+             let clock_layout = layout_metrics(Mode::Clock, radius);
+             if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                 let primary_screen = outer.min + closed_layout.primary_center.to_vec2();
+@@ -316,6 +340,64 @@ impl eframe::App for RetroClockApp {
+         // ── Current absolute cursor position (Windows: via GetCursorPos) ──
+         let cursor_screen: Option<egui::Pos2> = platform::get_cursor_screen_pos();
+ 
++        // ── Config secondary viewport ─────────────────────────────────────
++        if self.config_open {
++            let clock_pos = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
++            let clock_canvas = canvas_size_for_radius(radius);
++            let config_w = CONFIG_WINDOW_SIZE[0];
++            let config_h = CONFIG_WINDOW_SIZE[1];
++            // Center the config window over the main clock
++            let config_pos = clock_pos
++                .map(|p| {
++                    egui::pos2(
++                        p.x + clock_canvas / 2.0 - config_w / 2.0,
++                        p.y + clock_canvas / 2.0 - config_h / 2.0,
++                    )
++                })
++                .unwrap_or(egui::pos2(100.0, 100.0));
++
++            let mut local_state = self.window_state.value.clone();
++            let mut config_exit = false;
++            let mut preview_max_r: Option<f32> = None;
++
++            ctx.show_viewport_immediate(
++                egui::ViewportId::from_hash_of("config-window"),
++                egui::ViewportBuilder::default()
++                    .with_title("RetroClock Config")
++                    .with_inner_size(CONFIG_WINDOW_SIZE)
++                    .with_decorations(false)
++                    .with_resizable(false)
++                    .with_transparent(true)
++                    .with_window_level(egui::WindowLevel::AlwaysOnTop)
++                    .with_position(config_pos),
++                |vp_ctx, _class| {
++                    if vp_ctx.input(|i| i.viewport().close_requested()) {
++                        config_exit = true;
++                    }
++                    egui::CentralPanel::default()
++                        .frame(egui::Frame::NONE.fill(egui::Color32::TRANSPARENT))
++                        .show(vp_ctx, |ui| {
++                            let (exit, preview) = config_overlay::show(ui, &mut local_state);
++                            if exit {
++                                config_exit = true;
++                            }
++                            preview_max_r = preview;
++                        });
++                },
++            );
++
++            self.window_state.value = local_state;
++            self.preview_max_radius = preview_max_r;
++
++            if config_exit {
++                self.config_open = false;
++                self.always_on_top_reclaim_paused = false;
++                self.window_state.save();
++            }
++        } else {
++            self.preview_max_radius = None;
++        }
++
+         egui::CentralPanel::default()
+             .frame(egui::Frame::NONE.fill(FRAME_BG))
+             .show(ctx, |ui| {
+@@ -432,42 +514,112 @@ impl eframe::App for RetroClockApp {
+                     }
+ 
+                     // ══════════════════════════════════════════════════════
+-                    // CONFIG mode  (no window drag, overlay on top)
++                    // SIDECAR mode  (pomodoro timer; no window drag)
+                     // ══════════════════════════════════════════════════════
+-                    Mode::Config => {}
++                    Mode::Sidecar => {}
+                 } // end match self.mode
+ 
+-                // Handle RMB release for both modes: finish resize, or tap-to-enter Config.
++                // Handle RMB release: finish resize, or tap → context menu.
+                 if rbutton_released && self.rclick_press_screen.is_some() {
+                     if self.rclick_is_resize {
+-                        // Flush the new radius to disk immediately.
+                         self.window_state.save();
+-                    } else if self.mode == Mode::Clock {
+-                        // Clean tap in Clock mode → enter Config mode.
+-                        self.enter_config_mode(ctx, radius);
++                    } else if self.mode == Mode::Clock && !self.context_menu_open {
++                        // Clean tap in Clock mode → show context menu
++                        self.context_menu_open = true;
++                        self.context_menu_pos = ctx.input(|i| i.pointer.hover_pos());
+                     }
+ 
+                     self.rclick_press_screen = None;
+                     self.rclick_is_resize = false;
+                 }
+ 
+-                // ── Config mode: focus-loss + timeout auto-exit ───────────
+-                if self.mode == Mode::Config {
+-                    let timeout_secs = self.window_state.value.config_mode_timeout_secs as f32;
+-                    let elapsed = self
+-                        .config_mode_entered
+-                        .map(|t| t.elapsed().as_secs_f32())
+-                        .unwrap_or(0.0);
+-
+-                    // Auto-exit on timeout.
+-                    if elapsed >= timeout_secs && !self.sidecar_closing {
+-                        self.sidecar_closing = true;
+-                    }
++                // Dismiss context menu on Escape
++                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
++                    self.context_menu_open = false;
++                }
+ 
+-                    // Auto-exit when window loses focus (user clicked another window).
+-                    let focused = ctx.input(|i| i.viewport().focused);
+-                    if focused == Some(false) && !self.sidecar_closing {
+-                        self.sidecar_closing = true;
++                // ── Context menu ──────────────────────────────────────────
++                if self.context_menu_open {
++                    if let Some(menu_pos) = self.context_menu_pos {
++                        let alpha = self.window_state.value.inner_face_alpha;
++                        let bg = egui::Color32::from_rgba_unmultiplied(
++                            0,
++                            0,
++                            0,
++                            alpha.saturating_add(50).min(230),
++                        );
++                        let hover_green = egui::Color32::from_rgb(0, 230, 90);
++
++                        let mut chosen: Option<&str> = None;
++                        let mut clicked_outside = false;
++
++                        let menu_resp = egui::Area::new(egui::Id::new("context-menu"))
++                            .order(egui::Order::Foreground)
++                            .fixed_pos(menu_pos)
++                            .show(ctx, |ui| {
++                                egui::Frame::new()
++                                    .fill(bg)
++                                    .corner_radius(egui::CornerRadius::same(6_u8))
++                                    .stroke(egui::Stroke::new(
++                                        1.0,
++                                        egui::Color32::from_rgba_unmultiplied(80, 80, 80, 180),
++                                    ))
++                                    .inner_margin(egui::Margin::same(4.0))
++                                    .show(ui, |ui| {
++                                        ui.set_min_width(110.0);
++                                        for label in &["Config", "Sidecar"] {
++                                            let btn_pos = ui.next_widget_position();
++                                            let btn_rect_est = egui::Rect::from_min_size(
++                                                btn_pos,
++                                                egui::vec2(110.0, 26.0),
++                                            );
++                                            let is_hovered =
++                                                ui.rect_contains_pointer(btn_rect_est);
++                                            let (fill, text_color) = if is_hovered {
++                                                (
++                                                    egui::Color32::from_rgba_unmultiplied(
++                                                        0, 80, 30, 180,
++                                                    ),
++                                                    hover_green,
++                                                )
++                                            } else {
++                                                (
++                                                    egui::Color32::TRANSPARENT,
++                                                    egui::Color32::WHITE,
++                                                )
++                                            };
++                                            let btn = egui::Button::new(
++                                                egui::RichText::new(*label)
++                                                    .color(text_color)
++                                                    .size(13.0),
++                                            )
++                                            .fill(fill)
++                                            .stroke(egui::Stroke::NONE)
++                                            .corner_radius(egui::CornerRadius::same(4_u8));
++                                            if ui.add_sized([110.0, 26.0], btn).clicked() {
++                                                chosen = Some(*label);
++                                            }
++                                        }
++                                    });
++                            });
++
++                        let menu_rect = menu_resp.response.rect;
++                        if ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
++                            let pos = ctx.input(|i| i.pointer.hover_pos());
++                            if pos.is_none_or(|p| !menu_rect.contains(p)) {
++                                clicked_outside = true;
++                            }
++                        }
++
++                        if clicked_outside || chosen.is_some() {
++                            self.context_menu_open = false;
++                            self.context_menu_pos = None;
++                            match chosen {
++                                Some("Config") => self.open_config(),
++                                Some("Sidecar") => self.enter_sidecar_mode(ctx, radius),
++                                _ => {}
++                            }
++                        }
+                     }
+                 }
+ 
+@@ -477,6 +629,14 @@ impl eframe::App for RetroClockApp {
+                 let smooth = self.window_state.value.smooth_second_hand;
+                 let preview_max_r = self.preview_max_radius;
+ 
++                // Clear expired pomodoro
++                if let Some(start) = self.active_pom_start {
++                    let elapsed_mins = start.elapsed().as_secs_f32() / 60.0;
++                    if elapsed_mins >= self.active_pom_duration_mins as f32 {
++                        self.active_pom_start = None;
++                    }
++                }
++
+                 analog_clock::paint_clock(
+                     &painter,
+                     &analog_clock::ClockPaintParams {
+@@ -491,9 +651,30 @@ impl eframe::App for RetroClockApp {
+                     },
+                 );
+ 
+-                // Draw the Side Car circle sliding out from behind the main clock.
+-                // Clip to the region right of the main clock edge so it literally
+-                // emerges from behind it as the animation progresses.
++                // ── Active pom arc ───────────────────────────────────────
++                if let Some(_pom_start) = self.active_pom_start {
++                    // Compute the minute fractional position when the pom started
++                    // (stored as the minute of the clock at start time, not advancing)
++                    let start_minute = {
++                        // We stored pom_start_minute in active_pom_start indirectly;
++                        // use the current-minus-elapsed to get the original start minute.
++                        let elapsed_secs = _pom_start.elapsed().as_secs_f32();
++                        let elapsed_minutes = elapsed_secs / 60.0;
++                        let current_minute = now.minute() as f32
++                            + now.second() as f32 / 60.0;
++                        // Start minute = current - elapsed (wrapping at 60)
++                        ((current_minute - elapsed_minutes).rem_euclid(60.0)) / 60.0
++                    };
++                    pomodoro_sidecar::paint_pom_arc_on_clock(
++                        &painter,
++                        primary_center,
++                        radius,
++                        start_minute,
++                        self.active_pom_duration_mins,
++                    );
++                }
++
++                // ── Sidecar circle (slide animation) ─────────────────────
+                 if let Some(target_sc) = sidecar_center {
+                     let eased = ease_out_cubic(self.sidecar_anim_t);
+                     let visual_sc = egui::pos2(
+@@ -504,42 +685,41 @@ impl eframe::App for RetroClockApp {
+                         egui::pos2(primary_center.x + radius, rect.min.y),
+                         rect.max,
+                     );
+-                    painter.with_clip_rect(clip).circle_stroke(
+-                        visual_sc,
+-                        radius,
+-                        egui::Stroke::new(3.0, clock_outline()),
+-                    );
+-                }
+ 
+-                // ── Config overlay (shown only once Side Car is fully extended) ──
+-                if self.mode == Mode::Config && !self.sidecar_closing && self.sidecar_anim_t >= 1.0
+-                {
+-                    let timeout_secs = self.window_state.value.config_mode_timeout_secs as f32;
+-                    let elapsed = self
+-                        .config_mode_entered
+-                        .map(|t| t.elapsed().as_secs_f32())
+-                        .unwrap_or(0.0);
+-                    let time_remaining = (timeout_secs - elapsed).max(0.0);
+-
+-                    let (exit, keep_alive, new_preview) = config_overlay::show(
+-                        ui,
+-                        sidecar_center.unwrap_or(primary_center),
+-                        radius,
+-                        &mut self.window_state.value,
+-                        time_remaining,
+-                    );
+-                    self.preview_max_radius = new_preview;
+-                    if keep_alive {
+-                        self.config_mode_entered = Some(Instant::now());
+-                    }
+-                    if exit && !self.sidecar_closing {
+-                        // Persist any toggle changes immediately, then start close animation.
+-                        self.window_state.save();
+-                        self.sidecar_closing = true;
+-                        self.preview_max_radius = None;
++                    // Draw sidecar face (only when fully visible)
++                    if self.mode == Mode::Sidecar && !self.sidecar_closing && self.sidecar_anim_t >= 1.0 {
++                        let pom_active = self.active_pom_start.is_some();
++                        let action = pomodoro_sidecar::paint_pom_sidecar(
++                            ui,
++                            &painter.with_clip_rect(clip),
++                            visual_sc,
++                            radius,
++                            self.window_state.value.pom_duration_minutes,
++                            self.window_state.value.pom_scroll_increment,
++                            pom_active,
++                        );
++                        match action {
++                            pomodoro_sidecar::PomAction::Start => {
++                                // Record pom start and close sidecar
++                                self.active_pom_start = Some(Instant::now());
++                                self.active_pom_duration_mins =
++                                    self.window_state.value.pom_duration_minutes;
++                                self.window_state.save();
++                                self.sidecar_closing = true;
++                            }
++                            pomodoro_sidecar::PomAction::AdjustDuration(new_dur) => {
++                                self.window_state.value.pom_duration_minutes = new_dur;
++                            }
++                            pomodoro_sidecar::PomAction::None => {}
++                        }
++                    } else {
++                        // Just draw the outline circle during animation
++                        painter.with_clip_rect(clip).circle_stroke(
++                            visual_sc,
++                            radius,
++                            egui::Stroke::new(3.0, clock_outline()),
++                        );
+                     }
+-                } else {
+-                    self.preview_max_radius = None;
+                 }
+ 
+                 // ── Debug overlay ─────────────────────────────────────────
+@@ -643,9 +823,9 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn test_layout_metrics_config_mode() {
+-        let metrics = layout_metrics(Mode::Config, 100.0);
+-        // In config mode, there should be a sidecar
++    fn test_layout_metrics_sidecar_mode() {
++        let metrics = layout_metrics(Mode::Sidecar, 100.0);
++        // In sidecar mode, there should be a sidecar
+         assert_ne!(metrics.sidecar_center, None);
+         let sidecar = metrics.sidecar_center.unwrap();
+         // Sidecar should be to the right of primary
+@@ -665,12 +845,12 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn test_layout_metrics_window_size_config() {
++    fn test_layout_metrics_window_size_sidecar() {
+         let radius = 100.0;
+         let diameter = radius * 2.0;
+         let gap = sidecar_gap(radius);
+-        let metrics = layout_metrics(Mode::Config, radius);
+-        // In config mode, window width should be: margin + diameter + gap + diameter + margin
++        let metrics = layout_metrics(Mode::Sidecar, radius);
++        // In sidecar mode, window width should be: margin + diameter + gap + diameter + margin
+         let expected_width = WINDOW_EDGE_MARGIN + diameter + gap + diameter + WINDOW_EDGE_MARGIN;
+         let expected_height = diameter + WINDOW_EDGE_MARGIN * 2.0;
+         assert_eq!(metrics.window_size.x, expected_width);
+@@ -682,7 +862,7 @@ mod tests {
+         let radius = 100.0;
+         let diameter = radius * 2.0;
+         let gap = sidecar_gap(radius);
+-        let metrics = layout_metrics(Mode::Config, radius);
++        let metrics = layout_metrics(Mode::Sidecar, radius);
+ 
+         let primary = metrics.primary_center;
+         let sidecar = metrics.sidecar_center.unwrap();
+@@ -695,8 +875,8 @@ mod tests {
+     #[test]
+     fn test_layout_metrics_different_radii() {
+         // Layout metrics should scale proportionally with radius
+-        let metrics_small = layout_metrics(Mode::Config, 50.0);
+-        let metrics_large = layout_metrics(Mode::Config, 100.0);
++        let metrics_small = layout_metrics(Mode::Sidecar, 50.0);
++        let metrics_large = layout_metrics(Mode::Sidecar, 100.0);
+ 
+         // Larger radius should result in larger window size
+         assert!(metrics_large.window_size.x > metrics_small.window_size.x);
+@@ -713,8 +893,8 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn test_layout_preserves_primary_center_in_config() {
+-        let metrics = layout_metrics(Mode::Config, 100.0);
++    fn test_layout_preserves_primary_center_in_sidecar() {
++        let metrics = layout_metrics(Mode::Sidecar, 100.0);
+         // Primary center should be same in both modes
+         let metrics_normal = layout_metrics(Mode::Clock, 100.0);
+         assert_eq!(metrics.primary_center.x, metrics_normal.primary_center.x);
+diff --git a/src/config.rs b/src/config.rs
+index 83abc52..4209159 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -58,6 +58,12 @@ pub struct WindowStateFile {
+     /// Periodically reassert always-on-top z-order.
+     #[serde(default)]
+     pub always_on_top_reclaim: bool,
++    /// Last pomodoro duration set by the user (minutes, 1..=60).
++    #[serde(default = "default_pom_duration_minutes")]
++    pub pom_duration_minutes: u32,
++    /// How many minutes each scroll tick adjusts the pomodoro timer (1..=10).
++    #[serde(default = "default_pom_scroll_increment")]
++    pub pom_scroll_increment: u32,
+ }
+ 
+ fn default_radius() -> f32 {
+@@ -80,6 +86,14 @@ fn default_config_mode_timeout_secs() -> u32 {
+     20
+ }
+ 
++fn default_pom_duration_minutes() -> u32 {
++    25
++}
++
++fn default_pom_scroll_increment() -> u32 {
++    1
++}
++
+ impl Default for WindowStateFile {
+     fn default() -> Self {
+         Self {
+@@ -95,6 +109,8 @@ impl Default for WindowStateFile {
+             max_canvas_size: default_max_canvas_size(),
+             config_mode_timeout_secs: default_config_mode_timeout_secs(),
+             always_on_top_reclaim: false,
++            pom_duration_minutes: default_pom_duration_minutes(),
++            pom_scroll_increment: default_pom_scroll_increment(),
+         }
+     }
+ }
+@@ -110,6 +126,8 @@ impl WindowStateFile {
+         };
+         self.max_canvas_size = self.max_canvas_size.max(MIN_CANVAS_SIZE + 100);
+         self.config_mode_timeout_secs = self.config_mode_timeout_secs.max(3);
++        self.pom_duration_minutes = self.pom_duration_minutes.clamp(1, 60);
++        self.pom_scroll_increment = self.pom_scroll_increment.clamp(1, 10);
+         self
+     }
+ 
+diff --git a/src/modes/mod.rs b/src/modes/mod.rs
+index d722655..82ec980 100644
+--- a/src/modes/mod.rs
++++ b/src/modes/mod.rs
+@@ -2,14 +2,14 @@
+ pub enum Mode {
+     #[default]
+     Clock,
+-    Config,
++    Sidecar,
+ }
+ 
+ impl Mode {
+     pub fn toggle(self) -> Self {
+         match self {
+-            Self::Clock => Self::Config,
+-            Self::Config => Self::Clock,
++            Self::Clock => Self::Sidecar,
++            Self::Sidecar => Self::Clock,
+         }
+     }
+ }
+@@ -25,24 +25,23 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn test_mode_toggle_clock_to_config() {
++    fn test_mode_toggle_clock_to_sidecar() {
+         let mode = Mode::Clock;
+-        assert_eq!(mode.toggle(), Mode::Config);
++        assert_eq!(mode.toggle(), Mode::Sidecar);
+     }
+ 
+     #[test]
+-    fn test_mode_toggle_config_to_clock() {
+-        let mode = Mode::Config;
++    fn test_mode_toggle_sidecar_to_clock() {
++        let mode = Mode::Sidecar;
+         assert_eq!(mode.toggle(), Mode::Clock);
+     }
+ 
+     #[test]
+     fn test_mode_toggle_is_involutory() {
+-        // Toggling twice should return to the original mode
+         let mode = Mode::Clock;
+         assert_eq!(mode.toggle().toggle(), mode);
+ 
+-        let mode = Mode::Config;
++        let mode = Mode::Sidecar;
+         assert_eq!(mode.toggle().toggle(), mode);
+     }
+ }
+diff --git a/src/widgets/config_overlay.rs b/src/widgets/config_overlay.rs
+index d11f7f4..31522b2 100644
+--- a/src/widgets/config_overlay.rs
++++ b/src/widgets/config_overlay.rs
+@@ -12,232 +12,193 @@ const PM_OPTIONS: &[&str] = &[
+     "PM",
+ ];
+ 
+-/// Show the configuration overlay panel centered on the sidecar clock face.
++/// Show the configuration panel inside the secondary config viewport.
+ ///
+-/// Returns `(exit, keep_alive, preview_max_radius)`:
+-/// - `exit`: user requested to leave Config mode
+-/// - `keep_alive`: interaction occurred that should reset the auto-close timer
++/// Returns `(exit, preview_max_radius)`:
++/// - `exit`: user clicked the Close button
+ /// - `preview_max_radius`: radius to draw as a ghost circle on the main clock face this frame
+-pub fn show(
+-    ui: &mut egui::Ui,
+-    sidecar_center: egui::Pos2,
+-    sidecar_radius: f32,
+-    state: &mut WindowStateFile,
+-    time_remaining_secs: f32,
+-) -> (bool, bool, Option<f32>) {
+-    const PANEL_MIN_W: f32 = 150.0;
++pub fn show(ui: &mut egui::Ui, state: &mut WindowStateFile) -> (bool, Option<f32>) {
++    const PANEL_W: f32 = 270.0;
++    const PADDING: f32 = 12.0;
+ 
+-    let sidecar_inner = (sidecar_radius * 2.0 - 20.0).max(40.0);
+-    let panel_w = 270.0_f32.min(sidecar_inner).max(PANEL_MIN_W);
+-    let padding = 10.0;
+-    let _panel_size = egui::vec2(panel_w, 0.0); // height is auto
+-    let panel_pos = egui::pos2(sidecar_center.x - panel_w / 2.0, sidecar_center.y - 240.0);
+-
+-    let mut keep_alive = false;
++    let mut exit = false;
+     let mut preview_max_radius: Option<f32> = None;
+ 
+-    let inner = egui::Area::new(egui::Id::new("config-overlay"))
+-        .order(egui::Order::Foreground)
+-        .fixed_pos(panel_pos)
+-        .show(ui.ctx(), |ui| {
+-            egui::Frame::new()
+-                .fill(egui::Color32::from_rgba_unmultiplied(10, 22, 12, 220))
+-                .corner_radius(egui::CornerRadius::same(8_u8))
+-                .stroke(egui::Stroke::new(
+-                    1.5,
+-                    egui::Color32::from_rgba_unmultiplied(0, 200, 80, 180),
+-                ))
+-                .inner_margin(egui::Margin::same(padding as i8))
+-                .show(ui, |ui| {
+-                    let content_w = panel_w - padding * 2.0;
+-                    ui.set_min_width(content_w);
+-                    ui.set_max_width(content_w);
++    egui::Frame::new()
++        .fill(egui::Color32::from_rgba_unmultiplied(10, 22, 12, 240))
++        .inner_margin(egui::Margin::same(PADDING))
++        .show(ui, |ui| {
++            ui.set_min_width(PANEL_W - PADDING * 2.0);
++            ui.set_max_width(PANEL_W - PADDING * 2.0);
+ 
+-                    // ── Header ───────────────────────────────────────────
+-                    ui.vertical_centered(|ui| {
+-                        ui.label(
+-                            egui::RichText::new("⚙  CONFIG MODE")
+-                                .color(egui::Color32::from_rgb(0, 230, 90))
+-                                .size(15.0)
+-                                .strong(),
+-                        );
+-                    });
+-                    ui.add_space(6.0);
++            // ── Header ───────────────────────────────────────────────────
++            ui.vertical_centered(|ui| {
++                ui.label(
++                    egui::RichText::new("⚙  CONFIG")
++                        .color(egui::Color32::from_rgb(0, 230, 90))
++                        .size(16.0)
++                        .strong(),
++                );
++            });
++            ui.add_space(8.0);
+ 
+-                    // ── Smooth Second Hand ───────────────────────────────
+-                    toggle_row(
+-                        ui,
+-                        "Smooth Second Hand",
+-                        &mut state.smooth_second_hand,
+-                        28.0,
+-                        "Animates the second hand with a smooth continuous sweep \
+-                         instead of once-per-second ticks.",
+-                    );
+-                    ui.add_space(4.0);
++            // ── Smooth Second Hand ───────────────────────────────────────
++            toggle_row(
++                ui,
++                "Smooth Second Hand",
++                &mut state.smooth_second_hand,
++                28.0,
++                "Animates the second hand with a smooth continuous sweep \
++                 instead of once-per-second ticks.",
++            );
++            ui.add_space(4.0);
+ 
+-                    // ── Reduce Font Scaling ─────────────────────────────
+-                    toggle_row(
+-                        ui,
+-                        "Reduce Font Scaling",
+-                        &mut state.reduce_font_scaling,
+-                        28.0,
+-                        "When enabled, clock numerals use gentler nonlinear scaling so font size
+-                         changes less aggressively across clock sizes.",
+-                    );
+-                    ui.add_space(4.0);
++            // ── Reduce Font Scaling ──────────────────────────────────────
++            toggle_row(
++                ui,
++                "Reduce Font Scaling",
++                &mut state.reduce_font_scaling,
++                28.0,
++                "When enabled, clock numerals use gentler nonlinear scaling so font size
++                 changes less aggressively across clock sizes.",
++            );
++            ui.add_space(4.0);
+ 
+-                    // ── Debug Overlay ────────────────────────────────────
+-                    toggle_row(
+-                        ui,
+-                        "Debug Overlay",
+-                        &mut state.debug_text,
+-                        28.0,
+-                        "Shows real-time debug information about the clock's internal state.",
+-                    );
+-                    ui.add_space(8.0);
++            // ── Debug Overlay ────────────────────────────────────────────
++            toggle_row(
++                ui,
++                "Debug Overlay",
++                &mut state.debug_text,
++                28.0,
++                "Shows real-time debug information about the clock's internal state.",
++            );
++            ui.add_space(8.0);
+ 
+-                    // ── Face Darkness ────────────────────────────────────
+-                    section_label(ui, "Face Darkness");
+-                    let mut alpha_f = state.inner_face_alpha as f32;
+-                    let resp = ui.add(
+-                        egui::Slider::new(&mut alpha_f, 0.0..=255.0)
+-                            .step_by(15.0)
+-                            .clamping(egui::SliderClamping::Always)
+-                            .show_value(true),
+-                    );
+-                    if resp.changed() {
+-                        state.inner_face_alpha = alpha_f.round() as u8;
+-                        keep_alive = true;
+-                    }
+-                    resp.on_hover_text(
+-                        "Controls how dark the clock face fill is.\n\
+-                         0 = fully transparent, 255 = fully opaque black.",
+-                    );
+-                    ui.add_space(8.0);
++            // ── Face Darkness ────────────────────────────────────────────
++            section_label(ui, "Face Darkness");
++            let mut alpha_f = state.inner_face_alpha as f32;
++            let resp = ui.add(
++                egui::Slider::new(&mut alpha_f, 0.0..=255.0)
++                    .step_by(15.0)
++                    .clamping(egui::SliderClamping::Always)
++                    .show_value(true),
++            );
++            if resp.changed() {
++                state.inner_face_alpha = alpha_f.round() as u8;
++            }
++            resp.on_hover_text(
++                "Controls how dark the clock face fill is.\n\
++                 0 = fully transparent, 255 = fully opaque black.",
++            );
++            ui.add_space(8.0);
+ 
+-                    // ── PM Marker ────────────────────────────────────────
+-                    section_label(ui, "PM Marker");
+-                    ui.add_space(2.0);
+-                    let pm_resp = ui.horizontal_wrapped(|ui| {
+-                        for opt in PM_OPTIONS {
+-                            let selected = state.pm_marker_label.as_str() == *opt;
+-                            if radio_button(ui, opt, selected).clicked() {
+-                                state.pm_marker_label = opt.to_string();
+-                            }
+-                        }
+-                    });
+-                    pm_resp.response.on_hover_text(
+-                        "The symbol displayed next to the PM indicator dot on the clock face.",
+-                    );
+-                    ui.add_space(8.0);
+-
+-                    // ── Startup Position ─────────────────────────────────
+-                    section_label(ui, "Startup Position");
+-                    ui.add_space(2.0);
+-                    let sp_resp = ui.horizontal(|ui| {
+-                        let is_last = state.startup_position_mode == StartupPositionMode::LastClosed;
+-                        if radio_button(ui, "Last Closed", is_last).clicked() {
+-                            state.startup_position_mode = StartupPositionMode::LastClosed;
+-                        }
+-                        if radio_button(ui, "System Default", !is_last).clicked() {
+-                            state.startup_position_mode = StartupPositionMode::SystemDefault;
+-                        }
+-                    });
+-                    sp_resp.response.on_hover_text(
+-                        "Where the clock appears when launched.\n\
+-                         'Last Closed' restores the previous window position.",
+-                    );
+-                    ui.add_space(8.0);
+-
+-                    // ── Max Canvas Size ──────────────────────────────────
+-                    section_label(ui, "Max Canvas Size");
+-                    let mut max_size = state.max_canvas_size as f32;
+-                    let max_resp = ui.add(
+-                        egui::Slider::new(&mut max_size, 200.0..=2000.0)
+-                            .step_by(10.0)
+-                            .clamping(egui::SliderClamping::Always)
+-                            .suffix(" px")
+-                            .show_value(true),
+-                    );
+-                    if max_resp.changed() {
+-                        state.max_canvas_size = max_size as u32;
+-                        keep_alive = true;
++            // ── PM Marker ────────────────────────────────────────────────
++            section_label(ui, "PM Marker");
++            ui.add_space(2.0);
++            let pm_resp = ui.horizontal_wrapped(|ui| {
++                for opt in PM_OPTIONS {
++                    let selected = state.pm_marker_label.as_str() == *opt;
++                    if radio_button(ui, opt, selected).clicked() {
++                        state.pm_marker_label = opt.to_string();
+                     }
+-                    if max_resp.hovered() || max_resp.dragged() {
+-                        preview_max_radius = Some((max_size - 10.0) / 2.0);
+-                    }
+-                    max_resp.on_hover_text(
+-                        "The maximum size the clock can be resized to by right-click dragging.\n\
+-                         The ghost circle on the clock face previews the new boundary.",
+-                    );
+-                    ui.add_space(8.0);
++                }
++            });
++            pm_resp.response.on_hover_text(
++                "The symbol displayed next to the PM indicator dot on the clock face.",
++            );
++            ui.add_space(8.0);
+ 
+-                    // ── Config Timeout ───────────────────────────────────
+-                    section_label(ui, "Config Timeout");
+-                    let mut timeout = state.config_mode_timeout_secs as f32;
+-                    let to_resp = ui.add(
+-                        egui::Slider::new(&mut timeout, 3.0..=60.0)
+-                            .step_by(1.0)
+-                            .clamping(egui::SliderClamping::Always)
+-                            .suffix(" s")
+-                            .show_value(true),
+-                    );
+-                    if to_resp.changed() {
+-                        state.config_mode_timeout_secs = timeout as u32;
+-                        keep_alive = true;
+-                    }
+-                    to_resp.on_hover_text(
+-                        "How many seconds before Config Mode automatically closes due to inactivity.",
+-                    );
+-                    ui.add_space(8.0);
++            // ── Startup Position ─────────────────────────────────────────
++            section_label(ui, "Startup Position");
++            ui.add_space(2.0);
++            let sp_resp = ui.horizontal(|ui| {
++                let is_last = state.startup_position_mode == StartupPositionMode::LastClosed;
++                if radio_button(ui, "Last Closed", is_last).clicked() {
++                    state.startup_position_mode = StartupPositionMode::LastClosed;
++                }
++                if radio_button(ui, "System Default", !is_last).clicked() {
++                    state.startup_position_mode = StartupPositionMode::SystemDefault;
++                }
++            });
++            sp_resp.response.on_hover_text(
++                "Where the clock appears when launched.\n\
++                 'Last Closed' restores the previous window position.",
++            );
++            ui.add_space(8.0);
+ 
+-                    // ── Always on Top ────────────────────────────────────
+-                    toggle_row(
+-                        ui,
+-                        "Always on Top",
+-                        &mut state.always_on_top_reclaim,
+-                        28.0,
+-                        "Periodically reasserts the clock's always-on-top window ordering \
+-                         in case other apps push it behind.",
+-                    );
+-                    ui.add_space(padding);
++            // ── Max Canvas Size ───────────────────────────────────────────
++            section_label(ui, "Max Canvas Size");
++            let mut max_size = state.max_canvas_size as f32;
++            let max_resp = ui.add(
++                egui::Slider::new(&mut max_size, 200.0..=2000.0)
++                    .step_by(10.0)
++                    .clamping(egui::SliderClamping::Always)
++                    .suffix(" px")
++                    .show_value(true),
++            );
++            if max_resp.changed() {
++                state.max_canvas_size = max_size as u32;
++            }
++            if max_resp.hovered() || max_resp.dragged() {
++                preview_max_radius = Some((max_size - 10.0) / 2.0);
++            }
++            max_resp.on_hover_text(
++                "The maximum size the clock can be resized to by right-click dragging.\n\
++                 The ghost circle on the clock face previews the new boundary.",
++            );
++            ui.add_space(8.0);
+ 
+-                    // ── Hint bar ─────────────────────────────────────────
+-                    ui.separator();
+-                    ui.add_space(2.0);
+-                    ui.vertical_centered(|ui| {
+-                        let hint = format!(
+-                            "MMB or click outside to close  •  {}s",
+-                            time_remaining_secs.ceil() as u32,
+-                        );
+-                        ui.label(
+-                            egui::RichText::new(hint)
+-                                .color(egui::Color32::from_rgba_unmultiplied(140, 180, 140, 200))
+-                                .size(11.0),
+-                        );
+-                    });
+-                });
+-        });
+-
+-    let overlay_rect = inner.response.rect;
+-    let ctx = ui.ctx();
++            // ── Pomodoro Scroll Increment ────────────────────────────────
++            section_label(ui, "Pomodoro Scroll Increment");
++            let mut scroll_inc = state.pom_scroll_increment as f32;
++            let inc_resp = ui.add(
++                egui::Slider::new(&mut scroll_inc, 1.0..=10.0)
++                    .step_by(1.0)
++                    .clamping(egui::SliderClamping::Always)
++                    .suffix(" min")
++                    .show_value(true),
++            );
++            if inc_resp.changed() {
++                state.pom_scroll_increment = scroll_inc as u32;
++            }
++            inc_resp.on_hover_text(
++                "How many minutes each scroll tick adjusts the pomodoro timer.",
++            );
++            ui.add_space(8.0);
+ 
+-    // Middle-click anywhere → exit
+-    if ctx.input(|i| i.pointer.button_released(egui::PointerButton::Middle)) {
+-        return (true, keep_alive, preview_max_radius);
+-    }
++            // ── Always on Top ────────────────────────────────────────────
++            toggle_row(
++                ui,
++                "Always on Top",
++                &mut state.always_on_top_reclaim,
++                28.0,
++                "Periodically reasserts the clock's always-on-top window ordering \
++                 in case other apps push it behind.",
++            );
++            ui.add_space(PADDING);
+ 
+-    // Primary click outside the overlay panel → exit
+-    if ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
+-        let pos = ctx
+-            .input(|i| i.pointer.hover_pos())
+-            .unwrap_or(sidecar_center);
+-        if !overlay_rect.contains(pos) {
+-            return (true, keep_alive, preview_max_radius);
+-        }
+-    }
++            // ── Close button ─────────────────────────────────────────────
++            ui.separator();
++            ui.add_space(4.0);
++            ui.vertical_centered(|ui| {
++                let close_btn = egui::Button::new(
++                    egui::RichText::new("✕  Close")
++                        .color(egui::Color32::from_rgb(180, 255, 200))
++                        .size(13.0),
++                )
++                .fill(egui::Color32::from_rgba_unmultiplied(0, 60, 30, 220))
++                .stroke(egui::Stroke::new(
++                    1.5,
++                    egui::Color32::from_rgb(0, 200, 80),
++                ))
++                .corner_radius(egui::CornerRadius::same(5_u8));
++                if ui.add_sized([120.0, 28.0], close_btn).clicked() {
++                    exit = true;
++                }
++            });
++        });
+ 
+-    (false, keep_alive, preview_max_radius)
++    (exit, preview_max_radius)
+ }
+ 
+ fn section_label(ui: &mut egui::Ui, text: &str) {
+diff --git a/src/widgets/mod.rs b/src/widgets/mod.rs
+index a3ce086..7809ae0 100644
+--- a/src/widgets/mod.rs
++++ b/src/widgets/mod.rs
+@@ -1,3 +1,4 @@
+ pub mod analog_clock;
+ pub mod config_overlay;
+ pub mod debug_overlay;
++pub mod pomodoro_sidecar;
+diff --git a/src/widgets/pomodoro_sidecar.rs b/src/widgets/pomodoro_sidecar.rs
+new file mode 100644
+index 0000000..c02ae15
+--- /dev/null
++++ b/src/widgets/pomodoro_sidecar.rs
+@@ -0,0 +1,281 @@
++use eframe::egui;
++use std::f32::consts::TAU;
++
++/// Cyan color used for the pomodoro wedge/arc.
++pub const POM_CYAN: egui::Color32 = egui::Color32::from_rgb(0, 210, 230);
++/// Dim cyan fill for the wedge interior.
++pub fn pom_cyan_fill() -> egui::Color32 {
++    egui::Color32::from_rgba_unmultiplied(0, 180, 200, 90)
++}
++
++/// Actions the pomodoro sidecar can emit back to the app.
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub enum PomAction {
++    None,
++    /// User clicked START.
++    Start,
++    /// User scrolled; new clamped duration.
++    AdjustDuration(u32),
++}
++
++/// Paint the pomodoro sidecar face and handle scroll/click interactions.
++///
++/// - `center`: center of the sidecar circle in window space
++/// - `radius`: radius of the sidecar circle
++/// - `duration_minutes`: currently selected pomodoro duration (1..=60)
++/// - `scroll_increment`: minutes per scroll tick
++/// - `pom_active`: if true, show the ONGOING POM button instead of the normal face
++///
++/// Returns a [`PomAction`].
++pub fn paint_pom_sidecar(
++    ui: &mut egui::Ui,
++    painter: &egui::Painter,
++    center: egui::Pos2,
++    radius: f32,
++    duration_minutes: u32,
++    scroll_increment: u32,
++    pom_active: bool,
++) -> PomAction {
++    use crate::style::{clock_outline, DEFAULT_CIRCLE_STROKE};
++
++    let scale = radius / crate::style::DEFAULT_CIRCLE_RADIUS;
++
++    // ── Outer circle ─────────────────────────────────────────────────────────
++    painter.circle_stroke(
++        center,
++        radius,
++        egui::Stroke::new(DEFAULT_CIRCLE_STROKE * scale, clock_outline()),
++    );
++
++    // Dark inner fill
++    let inner_radius = (radius - DEFAULT_CIRCLE_STROKE * scale - 1.0).max(1.0);
++    painter.circle_filled(
++        center,
++        inner_radius,
++        egui::Color32::from_rgba_unmultiplied(10, 10, 10, 200),
++    );
++
++    // ── Cyan wedge fill (0 → duration_minutes) ───────────────────────────────
++    if !pom_active {
++        paint_pom_wedge(painter, center, inner_radius, duration_minutes);
++    }
++
++    // ── Tick marks (60 per revolution) ───────────────────────────────────────
++    let tick_outer = inner_radius;
++    let tick_short = tick_outer - 6.0 * scale;
++    let tick_long = tick_outer - 12.0 * scale;
++    let tick_stroke_thin = egui::Stroke::new(1.0 * scale, egui::Color32::from_rgb(160, 160, 160));
++    let tick_stroke_five =
++        egui::Stroke::new(2.0 * scale, egui::Color32::from_rgb(220, 220, 220));
++
++    for tick in 0..60 {
++        let turns = tick as f32 / 60.0;
++        let angle = turns * TAU;
++        let sin = angle.sin();
++        let cos = angle.cos();
++        let is_five = tick % 5 == 0;
++        let inner_r = if is_five { tick_long } else { tick_short };
++        let p1 = egui::pos2(center.x + tick_outer * sin, center.y - tick_outer * cos);
++        let p2 = egui::pos2(center.x + inner_r * sin, center.y - inner_r * cos);
++        painter.line_segment([p1, p2], if is_five { tick_stroke_five } else { tick_stroke_thin });
++    }
++
++    // ── Minute labels at 0, 5, 10, …, 55 ────────────────────────────────────
++    let label_radius = inner_radius - 24.0 * scale;
++    let font_size = (12.0 * scale).clamp(8.0, 18.0);
++    for step in 0..12u32 {
++        let minute_val = step * 5;
++        let turns = minute_val as f32 / 60.0;
++        let angle = turns * TAU;
++        let pos = egui::pos2(
++            center.x + label_radius * angle.sin(),
++            center.y - label_radius * angle.cos(),
++        );
++        painter.text(
++            pos,
++            egui::Align2::CENTER_CENTER,
++            minute_val.to_string(),
++            egui::FontId::proportional(font_size),
++            egui::Color32::WHITE,
++        );
++    }
++
++    // ── Center START / ONGOING POM button ────────────────────────────────────
++    let btn_radius = radius / 3.0;
++    let btn_rect = egui::Rect::from_center_size(center, egui::vec2(btn_radius * 2.0, btn_radius * 2.0));
++
++    let action = if pom_active {
++        // Red "ONGOING POM" button — not interactive beyond display
++        painter.circle_filled(
++            center,
++            btn_radius,
++            egui::Color32::from_rgb(180, 30, 30),
++        );
++        painter.circle_stroke(
++            center,
++            btn_radius,
++            egui::Stroke::new(2.0 * scale, egui::Color32::from_rgb(255, 80, 80)),
++        );
++        let label_size = (10.0 * scale).clamp(7.0, 14.0);
++        painter.text(
++            center,
++            egui::Align2::CENTER_CENTER,
++            "ONGOING\nPOM",
++            egui::FontId::proportional(label_size),
++            egui::Color32::WHITE,
++        );
++        PomAction::None
++    } else {
++        let btn_resp = ui.interact(
++            btn_rect,
++            ui.id().with("pom-start-btn"),
++            egui::Sense::click(),
++        );
++        let (btn_fill, btn_outline, text_color) = if btn_resp.hovered() {
++            (
++                egui::Color32::from_rgba_unmultiplied(0, 90, 45, 240),
++                egui::Stroke::new(2.5 * scale, egui::Color32::from_rgb(0, 230, 90)),
++                egui::Color32::from_rgb(180, 255, 200),
++            )
++        } else {
++            (
++                egui::Color32::from_rgba_unmultiplied(10, 40, 20, 220),
++                egui::Stroke::new(2.0 * scale, egui::Color32::from_rgb(0, 200, 100)),
++                egui::Color32::WHITE,
++            )
++        };
++
++        painter.circle_filled(center, btn_radius, btn_fill);
++        painter.circle_stroke(center, btn_radius, btn_outline);
++
++        let label_size = (13.0 * scale).clamp(9.0, 18.0);
++        painter.text(
++            center,
++            egui::Align2::CENTER_CENTER,
++            "START",
++            egui::FontId::proportional(label_size),
++            text_color,
++        );
++
++        if btn_resp.clicked() {
++            PomAction::Start
++        } else {
++            PomAction::None
++        }
++    };
++
++    // ── Scroll to adjust duration ─────────────────────────────────────────────
++    if !pom_active {
++        let sidecar_rect = egui::Rect::from_center_size(center, egui::vec2(radius * 2.0, radius * 2.0));
++        let scroll_resp = ui.interact(
++            sidecar_rect,
++            ui.id().with("pom-scroll"),
++            egui::Sense::hover(),
++        );
++        if scroll_resp.hovered() {
++            let scroll_delta = ui.input(|i| i.smooth_scroll_delta.y);
++            if scroll_delta.abs() > 0.1 {
++                let increment = scroll_increment as i32;
++                // Scroll up (positive y) = shorter; scroll down (negative y) = longer
++                let delta = if scroll_delta > 0.0 { -increment } else { increment };
++                let new_duration = ((duration_minutes as i32) + delta).clamp(1, 60) as u32;
++                if new_duration != duration_minutes {
++                    return PomAction::AdjustDuration(new_duration);
++                }
++            }
++        }
++    }
++
++    action
++}
++
++/// Draw the cyan filled wedge from 12 o'clock spanning `duration_minutes` clockwise.
++fn paint_pom_wedge(
++    painter: &egui::Painter,
++    center: egui::Pos2,
++    radius: f32,
++    duration_minutes: u32,
++) {
++    if duration_minutes == 0 {
++        return;
++    }
++
++    // Number of triangular segments to approximate the arc fill
++    let segments = (duration_minutes * 4).max(4) as usize;
++    let fraction = duration_minutes as f32 / 60.0;
++
++    let fill = pom_cyan_fill();
++
++    // Fan triangles from center
++    for i in 0..segments {
++        let t0 = i as f32 / segments as f32 * fraction;
++        let t1 = (i + 1) as f32 / segments as f32 * fraction;
++        let a0 = t0 * TAU;
++        let a1 = t1 * TAU;
++        let p0 = egui::pos2(center.x + radius * a0.sin(), center.y - radius * a0.cos());
++        let p1 = egui::pos2(center.x + radius * a1.sin(), center.y - radius * a1.cos());
++        painter.add(egui::Shape::convex_polygon(
++            vec![center, p0, p1],
++            fill,
++            egui::Stroke::NONE,
++        ));
++    }
++
++    // Outline the wedge boundary lines (from center to 0 and from center to end)
++    let end_angle = fraction * TAU;
++    let end_pt = egui::pos2(
++        center.x + radius * end_angle.sin(),
++        center.y - radius * end_angle.cos(),
++    );
++    let start_pt = egui::pos2(center.x, center.y - radius); // 12 o'clock
++
++    let edge_stroke = egui::Stroke::new(2.0, POM_CYAN);
++    painter.line_segment([center, start_pt], edge_stroke);
++    painter.line_segment([center, end_pt], edge_stroke);
++
++    // Outline arc along the rim
++    let arc_pts: Vec<egui::Pos2> = (0..=segments)
++        .map(|i| {
++            let t = i as f32 / segments as f32 * fraction;
++            let a = t * TAU;
++            egui::pos2(center.x + radius * a.sin(), center.y - radius * a.cos())
++        })
++        .collect();
++    painter.add(egui::Shape::line(
++        arc_pts,
++        egui::Stroke::new(2.0, POM_CYAN),
++    ));
++}
++
++/// Paint the active pomodoro arc on the main clock face.
++///
++/// - `start_minute_turns`: fractional position of the arc start (0..1, where 0 = 12 o'clock)
++/// - `duration_minutes`: length of the arc in minutes
++/// - `radius`: main clock radius
++pub fn paint_pom_arc_on_clock(
++    painter: &egui::Painter,
++    center: egui::Pos2,
++    radius: f32,
++    start_minute_turns: f32,
++    duration_minutes: u32,
++) {
++    use crate::style::{DEFAULT_CIRCLE_STROKE, DEFAULT_HOUR_NUMBER_RADIUS};
++
++    let scale = radius / crate::style::DEFAULT_CIRCLE_RADIUS;
++    // Arc sits just inside the hour number ring
++    let arc_radius = DEFAULT_HOUR_NUMBER_RADIUS * scale - 14.0 * scale;
++    let arc_stroke = egui::Stroke::new(DEFAULT_CIRCLE_STROKE * scale * 2.0, POM_CYAN);
++
++    let segments = (duration_minutes * 4).max(8) as usize;
++    let fraction = duration_minutes as f32 / 60.0;
++
++    let arc_pts: Vec<egui::Pos2> = (0..=segments)
++        .map(|i| {
++            let t = start_minute_turns + i as f32 / segments as f32 * fraction;
++            let a = t * TAU;
++            egui::pos2(center.x + arc_radius * a.sin(), center.y - arc_radius * a.cos())
++        })
++        .collect();
++
++    painter.add(egui::Shape::line(arc_pts, arc_stroke));
++}

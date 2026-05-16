@@ -2,14 +2,14 @@
 pub enum Mode {
     #[default]
     Clock,
-    Config,
+    Sidecar,
 }
 
 impl Mode {
     pub fn toggle(self) -> Self {
         match self {
-            Self::Clock => Self::Config,
-            Self::Config => Self::Clock,
+            Self::Clock => Self::Sidecar,
+            Self::Sidecar => Self::Clock,
         }
     }
 }
@@ -25,24 +25,23 @@ mod tests {
     }
 
     #[test]
-    fn test_mode_toggle_clock_to_config() {
+    fn test_mode_toggle_clock_to_sidecar() {
         let mode = Mode::Clock;
-        assert_eq!(mode.toggle(), Mode::Config);
+        assert_eq!(mode.toggle(), Mode::Sidecar);
     }
 
     #[test]
-    fn test_mode_toggle_config_to_clock() {
-        let mode = Mode::Config;
+    fn test_mode_toggle_sidecar_to_clock() {
+        let mode = Mode::Sidecar;
         assert_eq!(mode.toggle(), Mode::Clock);
     }
 
     #[test]
     fn test_mode_toggle_is_involutory() {
-        // Toggling twice should return to the original mode
         let mode = Mode::Clock;
         assert_eq!(mode.toggle().toggle(), mode);
 
-        let mode = Mode::Config;
+        let mode = Mode::Sidecar;
         assert_eq!(mode.toggle().toggle(), mode);
     }
 }
